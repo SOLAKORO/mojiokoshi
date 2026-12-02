@@ -107,6 +107,15 @@
         <option value="8">8分ごと</option>
       </select>
 
+      <label for="micGain">録音音量の補正（話し声を拾いやすくする）</label>
+      <select id="micGain">
+        <option value="4">標準（+12dB・おすすめ・音割れ防止つき）</option>
+        <option value="6">強め（+16dB・遠い声も拾う）</option>
+        <option value="2">弱め（+6dB）</option>
+        <option value="1">補正なし（そのまま録音）</option>
+      </select>
+      <p class="note">iPhone などのブラウザ録音は音が小さくなりやすいため、自動で音量を持ち上げつつ大きい声の音割れを防ぎます。</p>
+
       <label for="names">名前・用語の候補（Gemini に渡す。読点区切り）</label>
       <textarea id="names" rows="3"></textarea>
       <p class="note">児童の名前（正式な表記）は、ここに書き足してください。名前を入れると、聞き間違いがぐっと減ります。設定はこの端末の中だけに保存され、公開されません。</p>
@@ -188,7 +197,7 @@
   const pad = (n) => String(n).padStart(2, '0');
   const fmtDur = (sec) => { sec = Math.max(0, Math.round(sec || 0)); const h = Math.floor(sec / 3600), m = Math.floor(sec / 60) % 60, s = sec % 60; return (h ? h + ':' + pad(m) : pad(m)) + ':' + pad(s); };
   const fmtDate = (d) => `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-  const fileStamp = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}`;
+  const dateStamp = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
   const extOf = (mime) => /mp4|m4a|aac/.test(mime) ? 'm4a' : /webm/.test(mime) ? 'webm' : /ogg/.test(mime) ? 'ogg' : /wav/.test(mime) ? 'wav' : /mpeg|mp3/.test(mime) ? 'mp3' : 'm4a';
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -232,22 +241,27 @@
     try { if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen'); } catch { /* 非対応 */ }
   }
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && recorder && recorder.state !== 'inactive') lockScreen();
+    if (document.visibilityState === 'visible' && recorder && recorder.state !== 'inactive') {
+      lockScreen();
+      if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+    }
   });
 
-  function startMeter() {
+  function startMeter(analyser) {
     try {
-      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-      const src = audioCtx.createMediaStreamSource(stream);
-      const analyser = audioCtx.createAnalyser();
-      analyser.fftSize = 1024;
-      src.connect(analyser);
+      if (!analyser) {
+        if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        const src = audioCtx.createMediaStreamSource(stream);
+        analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 1024;
+        src.connect(analyser);
+      }
       const buf = new Uint8Array(analyser.fftSize);
       const draw = () => {
         analyser.getByteTimeDomainData(buf);
         let peak = 0;
         for (const v of buf) peak = Math.max(peak, Math.abs(v - 128));
-        $('meter').style.width = Math.min(100, peak / 128 * 160) + '%';
+        $('meter').style.width = Math.min(100, peak / 128 * 140) + '%';
         meterId = requestAnimationFrame(draw);
       };
       draw();
@@ -257,6 +271,45 @@
     cancelAnimationFrame(meterId);
     $('meter').style.width = '0';
     if (audioCtx) { audioCtx.close().catch(() => {}); audioCtx = null; }
+  }
+
+  // マイク入力に安全なゲイン補正＋音割れ防止コンプレッサーをかける（iOS Safari の低音量対策）
+  async function prepareRecordStream(rawStream, gainVal) {
+    if (!gainVal || gainVal <= 1) return { recStream: rawStream, analyser: null };
+    try {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return { recStream: rawStream, analyser: null };
+      audioCtx = new Ctx();
+      if (audioCtx.state === 'suspended') await audioCtx.resume();
+      if (typeof audioCtx.createMediaStreamDestination !== 'function') {
+        audioCtx.close().catch(() => {}); audioCtx = null;
+        return { recStream: rawStream, analyser: null };
+      }
+      const src = audioCtx.createMediaStreamSource(rawStream);
+      const hp = audioCtx.createBiquadFilter();
+      hp.type = 'highpass';
+      hp.frequency.value = 80; // 空調・机の振動など低音ノイズを軽く軽減
+      const gain = audioCtx.createGain();
+      gain.gain.value = gainVal;
+      const comp = audioCtx.createDynamicsCompressor();
+      comp.threshold.value = -14;
+      comp.knee.value = 12;
+      comp.ratio.value = 6;
+      comp.attack.value = 0.005;
+      comp.release.value = 0.15;
+      const analyser = audioCtx.createAnalyser();
+      analyser.fftSize = 1024;
+      const dest = audioCtx.createMediaStreamDestination();
+      src.connect(hp);
+      hp.connect(gain);
+      gain.connect(comp);
+      comp.connect(analyser);
+      comp.connect(dest);
+      return { recStream: dest.stream, analyser };
+    } catch {
+      if (audioCtx) { audioCtx.close().catch(() => {}); audioCtx = null; }
+      return { recStream: rawStream, analyser: null };
+    }
   }
 
   function pickMime() {
@@ -278,10 +331,14 @@
       setStatus('マイクを使えませんでした：' + e.message + '（マイクの使用を許可してください）', true);
       return;
     }
+    const gainVal = Number($('micGain').value || 4);
+    const { recStream, analyser } = await prepareRecordStream(stream, gainVal);
     mime = pickMime();
     const opts = { audioBitsPerSecond: 96000 };
     if (mime) opts.mimeType = mime;
-    try { recorder = new MediaRecorder(stream, opts); } catch { recorder = new MediaRecorder(stream); }
+    try { recorder = new MediaRecorder(recStream, opts); } catch {
+      try { recorder = new MediaRecorder(recStream); } catch { recorder = new MediaRecorder(stream); }
+    }
     mime = recorder.mimeType || mime || 'audio/mp4';
 
     session = Date.now(); seq = 0;
@@ -299,7 +356,7 @@
     startedAt = Date.now(); pausedTotal = 0; pausedAt = 0;
     timerId = setInterval(() => { $('timer').textContent = fmtDur(elapsed()); }, 500);
     lockScreen();
-    startMeter();
+    startMeter(analyser);
     $('recBtn').hidden = true; $('pauseBtn').hidden = false; $('stopBtn').hidden = false;
     $('pauseBtn').textContent = '一時停止';
     setStatus('🔴 録音中…');
@@ -422,7 +479,8 @@
 
   async function shareOrDownload(file) {
     if (navigator.canShare && navigator.canShare({ files: [file] })) {
-      try { await navigator.share({ files: [file], title: file.name }); return; }
+      // title や text を一緒に渡すと iOS の Google ドライブ共有で余計な .txt ファイルまで同時作成されるため files のみ渡す
+      try { await navigator.share({ files: [file] }); return; }
       catch (e) { if (e.name === 'AbortError') return; }
     }
     const a = document.createElement('a');
@@ -433,12 +491,12 @@
   async function shareAudio(id) {
     const r = await getRecord(id);
     const m = r.mime || r.audioBlob.type || 'audio/mp4';
-    await shareOrDownload(new File([r.audioBlob], `${fileStamp(new Date(r.id))}_録音.${extOf(m)}`, { type: m }));
+    await shareOrDownload(new File([r.audioBlob], `${dateStamp(new Date(r.id))}.${extOf(m)}`, { type: m }));
   }
   async function saveText(id, div) {
     const r = await getRecord(id);
     const text = div.querySelector('[data-role=text]').value;
-    await shareOrDownload(new File([text], `${fileStamp(new Date(r.id))}_文字起こし.txt`, { type: 'text/plain' }));
+    await shareOrDownload(new File([text], `${dateStamp(new Date(r.id))}_文字起こし.txt`, { type: 'text/plain' }));
   }
 
   // ===== 文字起こし =====
@@ -666,6 +724,8 @@
     $('model').value = store.get('model', DEFAULT_MODEL);
     if (!$('model').value) $('model').value = DEFAULT_MODEL;
     $('segMin').value = store.get('segMin', '5');
+    $('micGain').value = store.get('micGain', '4');
+    if (!$('micGain').value) $('micGain').value = '4';
     $('names').value = store.get('names', DEFAULT_NAMES);
     $('dict').value = store.get('dict', DEFAULT_DICT);
     if (!memKey) $('settings').open = true;
@@ -673,6 +733,7 @@
   $('saveSettings').onclick = () => {
     memKey = $('apiKey').value.trim();
     store.set('apiKey', memKey); store.set('model', $('model').value); store.set('segMin', $('segMin').value);
+    store.set('micGain', $('micGain').value);
     store.set('names', $('names').value); store.set('dict', $('dict').value);
     $('settingsMsg').textContent = '✅ 保存しました';
     setTimeout(() => ($('settingsMsg').textContent = ''), 2500);
@@ -682,6 +743,8 @@
     $('names').value = DEFAULT_NAMES; $('dict').value = DEFAULT_DICT;
     store.set('names', DEFAULT_NAMES); store.set('dict', DEFAULT_DICT);
   };
+
+  $('micGain').onchange = () => { store.set('micGain', $('micGain').value); };
 
   // ===== 起動 =====
   $('recBtn').onclick = startRecording;
